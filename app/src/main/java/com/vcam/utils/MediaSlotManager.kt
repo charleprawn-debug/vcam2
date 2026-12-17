@@ -28,6 +28,7 @@ object MediaSlotManager {
         context.contentResolver.openInputStream(uri)?.use { ins ->
             FileOutputStream(dest).use { out -> ins.copyTo(out) }
         }
+        dest.setReadable(true, false)
         prefs(context).edit()
             .putString("path_$slot", dest.absolutePath)
             .putBoolean("video_$slot", isVideo)
@@ -45,6 +46,10 @@ object MediaSlotManager {
 
     fun isSlotSet(context: Context, slot: Int): Boolean =
         getSlotPath(context, slot) != null
+
+    /** Returns slot 1 if populated, otherwise the first populated slot in 1..8. */
+    fun getFirstSetSlot(context: Context): Int? =
+        (1..8).firstOrNull { isSlotSet(context, it) }
 
     fun clearSlot(context: Context, slot: Int) {
         val path = prefs(context).getString("path_$slot", null)
@@ -130,7 +135,11 @@ object MediaSlotManager {
     }
 
     private fun slotFile(context: Context, slot: Int, ext: String): File {
-        val dir = File(context.filesDir, "slots").also { it.mkdirs() }
+        val dir = File(context.filesDir, "slots").also {
+            it.mkdirs()
+            it.setReadable(true, false)
+            it.setExecutable(true, false)
+        }
         return File(dir, "slot_$slot.$ext")
     }
 

@@ -191,6 +191,7 @@ class CameraInjector(
 
         // Force an initial render so the first frame is correct
         var firstRender = true
+        var usingTransformedSource = false
 
         try {
         while (running) {
@@ -208,7 +209,8 @@ class CameraInjector(
                         VcplaxEngine.setMirror(m)
                     }
 
-                    // Only re-render via switchSource for spatial transforms (zoom/scale/pan)
+                    // Re-render via switchSource for spatial transforms (zoom/scale/pan),
+                    // and restore original source cleanly when reset back to default.
                     val needsSpatial = (z != 1f || s != 1f || px != 0 || py != 0)
                     if (needsSpatial && cachedBitmap != null) {
                         val transformed = applyTransformsWithValues(cachedBitmap, 0, false, z, s, px, py)
@@ -217,9 +219,17 @@ class CameraInjector(
                         if (tp != null) {
                             try {
                                 VcplaxEngine.getProxy()?.switchSource(tp, 1)
+                                usingTransformedSource = true
                             } catch (e: Exception) {
                                 Log.w(TAG, "switchSource failed: ${e.message}")
                             }
+                        }
+                    } else if (!needsSpatial && usingTransformedSource) {
+                        try {
+                            VcplaxEngine.getProxy()?.switchSource(mediaPath, 1)
+                            usingTransformedSource = false
+                        } catch (e: Exception) {
+                            Log.w(TAG, "restore original source failed: ${e.message}")
                         }
                     }
                 } else {
@@ -419,18 +429,24 @@ class CameraInjector(
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(mediaPath)
-            val durationMs = retriever.extractMetadata(
+            val durationMs = (retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_DURATION
-            )?.toLongOrNull() ?: 5000L
+            )?.toLongOrNull() ?: 5000L).coerceAtLeast(100L)
 
-            var posMs = 0L
             val frameIntervalMs = 33L
+            val startWallMs = System.currentTimeMillis()
             var submittedFrames = 0L
 
             while (running) {
-                val frameBitmap = retriever.getFrameAtTime(
-                    posMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                )
+                val frameStartMs = System.currentTimeMillis()
+                val posMs = (frameStartMs - startWallMs) % durationMs
+                val frameBitmap = try {
+                    retriever.getFrameAtTime(
+                        posMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )
+                } catch (_: Exception) {
+                    null
+                }
                 if (frameBitmap != null) {
                     val transformed = applyTransforms(frameBitmap)
                     val yuyv = bitmapToYUYV(transformed, TARGET_W, TARGET_H)
@@ -442,11 +458,15 @@ class CameraInjector(
                         DiagnosticLog.info(TAG, "video frame submitted; count=$submittedFrames; path=$mediaPath; posMs=$posMs/$durationMs; size=${yuyv.size} bytes")
                     }
                 }
-                posMs += frameIntervalMs
-                if (posMs >= durationMs) posMs = 0L
-                delay(frameIntervalMs)
+                val elapsedMs = System.currentTimeMillis() - frameStartMs
+                val sleepMs = (frameIntervalMs - elapsedMs).coerceAtLeast(1L)
+                delay(sleepMs)
             }
-        } finally { retriever.release() }
+        } catch (e: Exception) {
+            DiagnosticLog.error(TAG, "streamVideo failed for $mediaPath", e)
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
+        }
     }
 
     // ── Transform helpers ───────────────────────────────────────────────────
@@ -530,12 +550,17 @@ class CameraInjector(
                 out
             } else bmp
 
-            val dir = File(context.cacheDir, "vcam_tmp").also { it.mkdirs() }
+            val dir = File(context.cacheDir, "vcam_tmp").also {
+                it.mkdirs()
+                it.setReadable(true, false)
+                it.setExecutable(true, false)
+            }
             // Use a unique filename per render so vcplax doesn't cache stale content
             val f   = File(dir, "transformed_frame_${System.nanoTime()}.jpg")
             java.io.FileOutputStream(f).use { out ->
                 opaque.compress(Bitmap.CompressFormat.JPEG, 95, out)
             }
+            f.setReadable(true, false)
             if (opaque !== bmp) opaque.recycle()
             // Clean up old temp files (keep only the latest 3)
             try {

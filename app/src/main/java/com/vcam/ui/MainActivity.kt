@@ -168,7 +168,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         binding.btnStartStop.isEnabled = serviceRunning ||
             ConnectServer.isEnabled(this) ||
-            MediaSlotManager.isSlotSet(this, 1)
+            MediaSlotManager.getFirstSetSlot(this) != null
     }
 
     // ── Slot Pickers ──────────────────────────────────────────────────────
@@ -308,7 +308,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun tryStartVCamService() {
         val bridgeEnabled = ConnectServer.isEnabled(this)
-        val hasLocalMedia = MediaSlotManager.isSlotSet(this, 1)
+        val hasLocalMedia = MediaSlotManager.getFirstSetSlot(this) != null
 
         // Bridge mode: if the link is enabled, start injection directly from
         // the live Bridg stream — no local media required.
@@ -356,12 +356,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun doStartService() {
-        val slot1Path = MediaSlotManager.getSlotPath(this, 1) ?: return
-        DiagnosticLog.info("MainActivity", "Starting local injection; mediaPath=$slot1Path")
+        val startSlot = MediaSlotManager.getFirstSetSlot(this) ?: return
+        val mediaPath = MediaSlotManager.getSlotPath(this, startSlot) ?: return
+        val isVideo = MediaSlotManager.isSlotVideo(this, startSlot)
+        val rotation = MediaSlotManager.getSlotRotation(this, startSlot)
+        DiagnosticLog.info("MainActivity", "Starting local injection; slot=$startSlot; isVideo=$isVideo; rot=$rotation; mediaPath=$mediaPath")
         val intent = Intent(this, VCamService::class.java).apply {
             action = VCamService.ACTION_START
-            putExtra(VCamService.EXTRA_MEDIA_PATH, slot1Path)
-            putExtra(VCamService.EXTRA_IS_VIDEO, false)
+            putExtra(VCamService.EXTRA_MEDIA_PATH, mediaPath)
+            putExtra(VCamService.EXTRA_IS_VIDEO, isVideo)
+            putExtra(VCamService.EXTRA_ROTATION, rotation)
+            putExtra(VCamService.EXTRA_SLOT, startSlot)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
         else startService(intent)

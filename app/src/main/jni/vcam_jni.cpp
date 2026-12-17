@@ -195,6 +195,7 @@ Java_com_vcam_utils_CameraInjector_nativeStopInjection(
 
     pthread_mutex_lock(&g_frame_lock);
     if (g_frame_buf) { free(g_frame_buf); g_frame_buf = nullptr; }
+    g_frame_size = 0;
     pthread_mutex_unlock(&g_frame_lock);
 
     /* Remove shared files */

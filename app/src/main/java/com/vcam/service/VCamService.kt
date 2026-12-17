@@ -41,6 +41,8 @@ class VCamService : Service() {
         const val EXTRA_TARGET_PACKAGE  = "extra_target_package"
         const val EXTRA_TARGET_NAME     = "extra_target_name"
         const val EXTRA_IS_VIDEO        = "extra_is_video"
+        const val EXTRA_ROTATION        = "extra_rotation"
+        const val EXTRA_SLOT            = "extra_slot"
 
         private const val CHANNEL_ID      = "vcam_channel"
         private const val NOTIFICATION_ID = 1001
@@ -177,10 +179,15 @@ class VCamService : Service() {
                 val targetPackage = intent.getStringExtra(EXTRA_TARGET_PACKAGE)
                 val targetName    = intent.getStringExtra(EXTRA_TARGET_NAME) ?: "All Apps"
                 val isVideo       = intent.getBooleanExtra(EXTRA_IS_VIDEO, false)
+                val initialSlot   = intent.getIntExtra(EXTRA_SLOT, 1)
+                val initialRot    = intent.getIntExtra(
+                    EXTRA_ROTATION,
+                    MediaSlotManager.getSlotRotation(this, initialSlot)
+                )
 
                 isActive = true
                 startForegroundCompat(buildNotification(targetName, isVideo, "Setting up…"))
-                serviceScope.launch { startInjection(mediaPath, targetPackage, targetName, isVideo) }
+                serviceScope.launch { startInjection(mediaPath, targetPackage, targetName, isVideo, initialRot) }
 
                 if (Settings.canDrawOverlays(this)) startFloatWindow(targetName, isVideo)
             }
@@ -241,15 +248,18 @@ class VCamService : Service() {
 
     private suspend fun startInjection(
         mediaPath: String, targetPackage: String?,
-        targetName: String, isVideo: Boolean
+        targetName: String, isVideo: Boolean,
+        initialRotation: Int = 0
     ) {
-        DiagnosticLog.info("VCamService", "starting injection; path=$mediaPath; target=$targetPackage; name=$targetName; video=$isVideo")
+        DiagnosticLog.info("VCamService", "starting injection; path=$mediaPath; target=$targetPackage; name=$targetName; video=$isVideo; rot=$initialRotation")
         try {
+            injector?.stop()
             injector = CameraInjector(
                 context       = this,
                 mediaPath     = mediaPath,
                 isVideo       = isVideo,
-                targetPackage = targetPackage
+                targetPackage = targetPackage,
+                rotation      = initialRotation
             )
             injector?.start()
             DiagnosticLog.info("VCamService", "CameraInjector start submitted")
@@ -266,15 +276,11 @@ class VCamService : Service() {
     private fun switchToSlot(slot: Int) {
         val path    = MediaSlotManager.getSlotPath(this, slot) ?: return
         val isVideo = MediaSlotManager.isSlotVideo(this, slot)
-        DiagnosticLog.info("VCamService", "slot switch requested; slot=$slot; path=$path; video=$isVideo")
+        val slotRot = MediaSlotManager.getSlotRotation(this, slot)
+        DiagnosticLog.info("VCamService", "slot switch requested; slot=$slot; path=$path; video=$isVideo; rot=$slotRot")
         serviceScope.launch {
             try {
-                val prevZoom  = injector?.zoomFactor    ?: 1f
-                val prevScale = injector?.frameFillScale ?: 1f
-                val prevPanX  = injector?.panX           ?: 0
-                val prevPanY  = injector?.panY           ?: 0
-                val prevRot   = injector?.rotation       ?: 0
-                val prevMirr  = injector?.mirror         ?: false
+                val prevMirr = injector?.mirror ?: false
 
                 injector?.stopMonitorOnly()
 
@@ -282,6 +288,8 @@ class VCamService : Service() {
                 var reuseActiveVcplax = false
                 if (proxy != null && VcplaxEngine.isRunning) {
                     val result = proxy.switchSource(path, if (isVideo) 2 else 1)
+                    try { proxy.setLoop(isVideo) } catch (_: Exception) {}
+                    try { proxy.setRotation(slotRot) } catch (_: Exception) {}
                     reuseActiveVcplax = VcplaxEngine.isRunning
                     DiagnosticLog.info("VCamService", "Binder switchSource returned=$result; stillRunning=$reuseActiveVcplax; reuse=$reuseActiveVcplax")
                 } else {
@@ -295,11 +303,11 @@ class VCamService : Service() {
                     targetPackage = null,
                     reuseActiveVcplax = reuseActiveVcplax
                 ).also {
-                    it.zoomFactor     = prevZoom
-                    it.frameFillScale = prevScale
-                    it.panX           = prevPanX
-                    it.panY           = prevPanY
-                    it.rotation       = prevRot
+                    it.zoomFactor     = 1f
+                    it.frameFillScale = 1f
+                    it.panX           = 0
+                    it.panY           = 0
+                    it.rotation       = slotRot
                     it.mirror         = prevMirr
                 }
                 injector?.start()
