@@ -1,12 +1,17 @@
 package com.vcam.service
 
+import android.Manifest
 import android.app.*
 import android.content.*
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.vcam.R
 import com.vcam.ui.MainActivity
 import com.vcam.utils.CameraInjector
@@ -39,6 +44,10 @@ class VCamService : Service() {
 
         private const val CHANNEL_ID      = "vcam_channel"
         private const val NOTIFICATION_ID = 1001
+
+        @Volatile
+        var isActive: Boolean = false
+            private set
     }
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
@@ -71,6 +80,8 @@ class VCamService : Service() {
                 }
                 FloatWindowService.ACTION_STOP_VCAM -> {
                     stopInjection()
+                    bridgeInjectionStarted = false
+                    isActive = false
                     stopFloatWindow()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -138,7 +149,9 @@ class VCamService : Service() {
 
     override fun onDestroy() {
         DiagnosticLog.info("VCamService", "Service destroyed; injectorPresent=${injector != null}; bridge=$bridgeInjectionStarted")
-        unregisterReceiver(controlReceiver)
+        isActive = false
+        try { unregisterReceiver(controlReceiver) } catch (_: Exception) {}
+        stopInjection()
         stopFloatWindow()
         stopConnectServer()
         serviceScope.cancel()
@@ -165,7 +178,8 @@ class VCamService : Service() {
                 val targetName    = intent.getStringExtra(EXTRA_TARGET_NAME) ?: "All Apps"
                 val isVideo       = intent.getBooleanExtra(EXTRA_IS_VIDEO, false)
 
-                startForeground(NOTIFICATION_ID, buildNotification(targetName, isVideo, "Setting up…"))
+                isActive = true
+                startForegroundCompat(buildNotification(targetName, isVideo, "Setting up…"))
                 serviceScope.launch { startInjection(mediaPath, targetPackage, targetName, isVideo) }
 
                 if (Settings.canDrawOverlays(this)) startFloatWindow(targetName, isVideo)
@@ -173,6 +187,7 @@ class VCamService : Service() {
             ACTION_STOP -> {
                 stopInjection()
                 bridgeInjectionStarted = false
+                isActive = false
                 stopFloatWindow()
                 stopConnectServer()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -181,8 +196,7 @@ class VCamService : Service() {
             ACTION_ENABLE_LINK -> {
                 ConnectServer.setEnabled(this, true)
                 startConnectServer()
-                startForeground(
-                    NOTIFICATION_ID,
+                startForegroundCompat(
                     buildNotification("OBS Bridge", false, "Waiting for Bridg frames…")
                 )
             }
@@ -192,10 +206,12 @@ class VCamService : Service() {
                 if (bridgeInjectionStarted) {
                     stopInjection()
                     bridgeInjectionStarted = false
+                    isActive = false
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } else if (injector == null) {
                     // If Bridg was enabled but no first frame arrived yet,
                     // release the foreground service notification as well.
+                    isActive = false
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -205,8 +221,8 @@ class VCamService : Service() {
                 // arrive, then auto-start injection on the first frame.
                 ConnectServer.setEnabled(this, true)
                 startConnectServer()
-                startForeground(
-                    NOTIFICATION_ID,
+                isActive = true
+                startForegroundCompat(
                     buildNotification("OBS Bridge", false, "Waiting for Bridg frames…")
                 )
                 // Ensure the bridge frame file exists so the live-stream
@@ -394,12 +410,14 @@ class VCamService : Service() {
                 inj?.zoomFactor = v
                 // Also broadcast to float window to update its label
                 sendBroadcast(Intent(FloatWindowService.ACTION_ZOOM_IN)
+                    .setPackage(packageName)
                     .putExtra(FloatWindowService.EXTRA_ZOOM_FACTOR, v))
             }
             "scale" -> {
                 val v = params.optDouble("value", 1.0).toFloat().coerceIn(0.3f, 2f)
                 inj?.frameFillScale = v
                 sendBroadcast(Intent(FloatWindowService.ACTION_SCALE_UP)
+                    .setPackage(packageName)
                     .putExtra(FloatWindowService.EXTRA_SCALE_FACTOR, v))
             }
             "pan" -> {
@@ -408,6 +426,7 @@ class VCamService : Service() {
                 inj?.panX = px
                 inj?.panY = py
                 sendBroadcast(Intent(FloatWindowService.ACTION_PAN_RIGHT)
+                    .setPackage(packageName)
                     .putExtra(FloatWindowService.EXTRA_PAN_X, px)
                     .putExtra(FloatWindowService.EXTRA_PAN_Y, py))
             }
@@ -417,6 +436,7 @@ class VCamService : Service() {
                 inj?.panX           = 0
                 inj?.panY           = 0
                 sendBroadcast(Intent(FloatWindowService.ACTION_PAN_RESET)
+                    .setPackage(packageName)
                     .putExtra(FloatWindowService.EXTRA_PAN_X, 0)
                     .putExtra(FloatWindowService.EXTRA_PAN_Y, 0)
                     .putExtra(FloatWindowService.EXTRA_ZOOM_FACTOR, 1f)
@@ -426,15 +446,48 @@ class VCamService : Service() {
                 val deg = params.optInt("degrees", 0) % 360
                 inj?.rotation = deg
                 VcplaxEngine.setRotation(deg)
-                sendBroadcast(Intent(FloatWindowService.ACTION_ROTATE).putExtra("rotation", deg))
+                sendBroadcast(Intent(FloatWindowService.ACTION_ROTATE)
+                    .setPackage(packageName)
+                    .putExtra("rotation", deg))
             }
             "mirror" -> {
                 val enabled = params.optBoolean("enabled", false)
                 inj?.mirror = enabled
                 VcplaxEngine.setMirror(enabled)
-                sendBroadcast(Intent(FloatWindowService.ACTION_MIRROR).putExtra("mirror", enabled))
+                sendBroadcast(Intent(FloatWindowService.ACTION_MIRROR)
+                    .setPackage(packageName)
+                    .putExtra("mirror", enabled))
             }
             "info" -> { /* responded by ConnectServer's ok() */ }
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        try {
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasCamera = ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasCamera) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                else ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+        } catch (e: Exception) {
+            DiagnosticLog.error("VCamService", "startForegroundCompat failed; trying fallback", e)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceCompat.startForeground(
+                        this, NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (fallbackErr: Exception) {
+                DiagnosticLog.error("VCamService", "startForeground fallback failed", fallbackErr)
+            }
         }
     }
 
@@ -445,20 +498,24 @@ class VCamService : Service() {
         isVideo: Boolean,
         isBridge: Boolean = false
     ) {
-        val i = Intent(this, FloatWindowService::class.java).apply {
-            action = FloatWindowService.ACTION_START
-            putExtra(FloatWindowService.EXTRA_TARGET_NAME, targetName)
-            putExtra(FloatWindowService.EXTRA_IS_VIDEO, isVideo)
-            putExtra(FloatWindowService.EXTRA_IS_BRIDGE, isBridge)
+        try {
+            val i = Intent(this, FloatWindowService::class.java).apply {
+                action = FloatWindowService.ACTION_START
+                putExtra(FloatWindowService.EXTRA_TARGET_NAME, targetName)
+                putExtra(FloatWindowService.EXTRA_IS_VIDEO, isVideo)
+                putExtra(FloatWindowService.EXTRA_IS_BRIDGE, isBridge)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
+            else startService(i)
+        } catch (e: Exception) {
+            DiagnosticLog.error("VCamService", "Failed to start FloatWindowService", e)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
-        else startService(i)
     }
 
     private fun stopFloatWindow() {
-        startService(Intent(this, FloatWindowService::class.java).apply {
-            action = FloatWindowService.ACTION_STOP_FLOAT
-        })
+        try {
+            stopService(Intent(this, FloatWindowService::class.java))
+        } catch (_: Exception) {}
     }
 
     // ── Helpers ───────────────────────────────────────────────────────

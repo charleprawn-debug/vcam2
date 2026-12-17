@@ -1,6 +1,7 @@
 package com.vcam.utils
 
 import android.content.Context
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -51,29 +52,43 @@ object VcplaxEngine {
     suspend fun setup(context: Context): Boolean = withContext(Dispatchers.IO) {
         DiagnosticLog.info(TAG, "setup entered; lib=$VC_LIB_PATH shadow=$SHADOW_LIB_PATH executable=$VCPLAX_PATH")
         try {
-            // 1. Detect architecture
-            val is32bit = RootManager.runCommand("file /system/bin/cameraserver").output.contains("32-bit")
+            // 1. Detect architecture reliably (many devices lack the `file` binary)
+            val fileOut = RootManager.runCommand("file /system/bin/cameraserver 2>/dev/null").output
+            val is32bit = when {
+                fileOut.contains("32-bit") -> true
+                fileOut.contains("64-bit") -> false
+                else -> Build.SUPPORTED_64_BIT_ABIS.isEmpty()
+            }
             val abiDir  = if (is32bit) "lib/armeabi-v7a" else "lib/arm64-v8a"
             Log.d(TAG, "ABI: $abiDir")
-            DiagnosticLog.info(TAG, "detected ABI=$abiDir; 32bit=$is32bit")
+            DiagnosticLog.info(TAG, "detected ABI=$abiDir; 32bit=$is32bit; abis=${Build.SUPPORTED_ABIS.joinToString()}")
 
-            // 2. Extract .so files from the APK zip to filesDir
-            val filesDir = context.filesDir.also { it.mkdirs() }
-            val apkPath  = context.applicationInfo.sourceDir
-            ZipFile(apkPath).use { zip ->
-                zip.entries().asSequence()
-                    .filter { it.name.startsWith(abiDir) && it.name.endsWith(".so") }
-                    .forEach { entry ->
-                        val dest = File(filesDir, entry.name)
-                        dest.parentFile?.mkdirs()
-                        zip.getInputStream(entry).use { ins ->
-                            FileOutputStream(dest).use { out -> ins.copyTo(out) }
+            // 2. Prefer already-extracted nativeLibraryDir (faster & split-APK safe), fallback to APK zip
+            val nativeDir = context.applicationInfo.nativeLibraryDir
+            val libDir: String = if (
+                File(nativeDir, "vcplax.so").exists() &&
+                File(nativeDir, "libvc.so").exists() &&
+                File(nativeDir, "libshadowhook.so").exists()
+            ) {
+                DiagnosticLog.info(TAG, "using pre-extracted nativeLibraryDir=$nativeDir")
+                nativeDir
+            } else {
+                val filesDir = context.filesDir.also { it.mkdirs() }
+                val apkPath  = context.applicationInfo.sourceDir
+                ZipFile(apkPath).use { zip ->
+                    zip.entries().asSequence()
+                        .filter { it.name.startsWith(abiDir) && it.name.endsWith(".so") }
+                        .forEach { entry ->
+                            val dest = File(filesDir, entry.name)
+                            dest.parentFile?.mkdirs()
+                            zip.getInputStream(entry).use { ins ->
+                                FileOutputStream(dest).use { out -> ins.copyTo(out) }
+                            }
+                            Log.d(TAG, "Extracted: ${entry.name}")
                         }
-                        Log.d(TAG, "Extracted: ${entry.name}")
-                    }
+                }
+                "$filesDir/$abiDir"
             }
-
-            val libDir = "$filesDir/$abiDir"
 
             // 3. Kill any running vcplax
             RootManager.runCommand("killall vcplax 2>/dev/null; sleep 0.3")

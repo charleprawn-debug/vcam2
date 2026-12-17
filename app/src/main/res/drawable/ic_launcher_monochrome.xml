@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Single-color monochrome icon with evenOdd lens cutout for Android 13+ themed icons -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M36,34 L41.5,34 L44.5,29 C45.3,27.8 46.6,27 48.1,27 L59.9,27 C61.4,27 62.7,27.8 63.5,29 L66.5,34 L72,34 C75.3,34 78,36.7 78,40 L78,70 C78,73.3 75.3,76 72,76 L36,76 C32.7,76 30,73.3 30,70 L30,40 C30,36.7 32.7,34 36,34 Z M54,42 C46.82,42 41,47.82 41,55 C41,62.18 46.82,68 54,68 C61.18,68 67,62.18 67,55 C67,47.82 61.18,42 54,42 Z M54,48 C50.13,48 47,51.13 47,55 C47,58.87 50.13,62 54,62 C57.87,62 61,58.87 61,55 C61,51.13 57.87,48 54,48 Z" />
+</vector>

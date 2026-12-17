@@ -14,10 +14,10 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.vcam.R
 import com.vcam.service.FloatWindowService
 import com.vcam.utils.MediaSlotManager
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -114,8 +114,8 @@ class PreviewActivity : AppCompatActivity() {
             true
         }
 
-        CoroutineScope(Dispatchers.Main).launch {
-            val bmp = withContext(Dispatchers.IO) { MediaSlotManager.getThumbnail(this@PreviewActivity, slot) }
+        lifecycleScope.launch {
+            val bmp = withContext(Dispatchers.IO) { MediaSlotManager.getThumbnail(this@PreviewActivity, slot, maxDim = 1280) }
             if (bmp != null) {
                 imageView.setImageBitmap(bmp)
                 imageView.scaleType = ImageView.ScaleType.MATRIX
@@ -130,7 +130,8 @@ class PreviewActivity : AppCompatActivity() {
         imageView.post {
             val vw = imageView.width.toFloat()
             val vh = imageView.height.toFloat()
-            val scale = minOf(vw / bmp.width, vh / bmp.height)
+            if (vw <= 0f || vh <= 0f || bmp.width <= 0 || bmp.height <= 0) return@post
+            val scale = minOf(vw / bmp.width, vh / bmp.height).coerceAtLeast(0.01f)
             baseScale = scale
             scaleFactor = scale
             matrix.reset()
@@ -154,14 +155,18 @@ class PreviewActivity : AppCompatActivity() {
     }
 
     private fun updateZoomLabel() {
-        tvZoom.text = "${(scaleFactor / baseScale * 100).toInt()}%"
+        val safeBase = if (baseScale > 0f) baseScale else 1f
+        tvZoom.text = "${(scaleFactor / safeBase * 100).toInt()}%"
     }
 
     private fun broadcastTransform() {
-        val zoom = (scaleFactor / baseScale).coerceIn(1f, 5f)
+        val safeBase = if (baseScale > 0f) baseScale else 1f
+        val zoom = (scaleFactor / safeBase).coerceIn(1f, 5f)
         sendBroadcast(Intent(FloatWindowService.ACTION_ZOOM_IN)
+            .setPackage(packageName)
             .putExtra(FloatWindowService.EXTRA_ZOOM_FACTOR, zoom))
         sendBroadcast(Intent(FloatWindowService.ACTION_PAN_RIGHT)
+            .setPackage(packageName)
             .putExtra(FloatWindowService.EXTRA_PAN_X, panX)
             .putExtra(FloatWindowService.EXTRA_PAN_Y, panY))
     }

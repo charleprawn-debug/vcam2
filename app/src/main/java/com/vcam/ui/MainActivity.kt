@@ -42,6 +42,7 @@ import com.vcam.viewmodel.MainViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -51,6 +52,7 @@ class MainActivity : AppCompatActivity() {
 
     private var livePreviewReceiver: BroadcastReceiver? = null
     private var lastFrameTime = 0L
+    private val previewDecoding = AtomicBoolean(false)
 
     private val pickMedia = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@registerForActivityResult
@@ -68,10 +70,12 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val allGranted = permissions.values.all { it }
+        val cameraGranted = permissions[android.Manifest.permission.CAMERA]
+            ?: (ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED)
         lifecycleScope.launch {
             viewModel.initRoot()
-            if (!allGranted) showSnack(getString(R.string.permissions_required))
+            if (!cameraGranted) showSnack(getString(R.string.permissions_required))
         }
     }
 
@@ -113,6 +117,7 @@ class MainActivity : AppCompatActivity() {
             goToLogin()
             return
         }
+        viewModel.setServiceRunning(VCamService.isActive)
         refreshLinkUI()
         refreshLivePreviewUI()
         registerLivePreviewReceiver()
@@ -137,7 +142,7 @@ class MainActivity : AppCompatActivity() {
             DiagnosticLog.info("MainActivity", "Root access check result=$hasRoot")
             if (hasRoot) CameraSystemLogCollector.start()
             else DiagnosticLog.warn("MainActivity", "Root unavailable; camera-system logcat capture needs root access")
-            binding.tvRootStatus.text = if (hasRoot) getString(R.string.root_granted) else getString(R.string.root_denied)
+            binding.tvRootStatus.text = if (hasRoot) "Root ✓" else "No Root"
             binding.tvRootStatus.setTextColor(
                 getColor(if (hasRoot) R.color.color_root_ok else R.color.color_root_fail)
             )
@@ -220,35 +225,31 @@ class MainActivity : AppCompatActivity() {
         val rotBtn = findViewById<ImageButton>(rotBtnId)
 
         val isSet  = MediaSlotManager.isSlotSet(this, slot)
+        delBtn?.visibility = if (isSet) View.VISIBLE else View.GONE
+        rotBtn?.visibility = if (isSet) View.VISIBLE else View.GONE
+
         if (isSet) {
-            val path = MediaSlotManager.getSlotPath(this, slot) ?: return
-            val isVideo = MediaSlotManager.isSlotVideo(this, slot)
-            val bmp: Bitmap? = if (isVideo) {
-                try {
-                    val mmr = android.media.MediaMetadataRetriever()
-                    mmr.setDataSource(path)
-                    val frame = mmr.getFrameAtTime(0)
-                    mmr.release()
-                    frame
-                } catch (_: Exception) { null }
-            } else {
-                try { android.graphics.BitmapFactory.decodeFile(path) } catch (_: Exception) { null }
-            }
-            val rot = MediaSlotManager.getSlotRotation(this, slot)
-            if (bmp != null) {
-                val matrix = android.graphics.Matrix().apply { postRotate(rot.toFloat()) }
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-                iv.setImageBitmap(rotated)
-            }
             iv.visibility = View.VISIBLE
             ph.visibility = View.GONE
+            lifecycleScope.launch {
+                val bmp = withContext(Dispatchers.IO) {
+                    MediaSlotManager.getThumbnail(this@MainActivity, slot, maxDim = 480)
+                }
+                if (!isFinishing && !isDestroyed && MediaSlotManager.isSlotSet(this@MainActivity, slot)) {
+                    if (bmp != null) {
+                        iv.setImageBitmap(bmp)
+                    } else {
+                        iv.setImageBitmap(null)
+                        iv.visibility = View.GONE
+                        ph.visibility = View.VISIBLE
+                    }
+                }
+            }
         } else {
             iv.setImageBitmap(null)
             iv.visibility = View.GONE
             ph.visibility = View.VISIBLE
         }
-        delBtn?.visibility = if (isSet) View.VISIBLE else View.GONE
-        rotBtn?.visibility = if (isSet) View.VISIBLE else View.GONE
     }
 
     // ── Start / Stop ──────────────────────────────────────────────────────
@@ -395,13 +396,14 @@ class MainActivity : AppCompatActivity() {
                 val intent = Intent(this, VCamService::class.java).apply {
                     action = VCamService.ACTION_ENABLE_LINK
                 }
-                startService(intent)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+                else startService(intent)
                 showSnack(getString(R.string.link_enabled_msg))
             } else {
                 val intent = Intent(this, VCamService::class.java).apply {
                     action = VCamService.ACTION_DISABLE_LINK
                 }
-                startService(intent)
+                try { startService(intent) } catch (_: Exception) {}
                 showSnack(getString(R.string.link_disabled_msg))
             }
             refreshLinkUI()
@@ -475,27 +477,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun registerLivePreviewReceiver() {
         if (livePreviewReceiver != null) return
+        val ivPreview = findViewById<ImageView>(R.id.iv_live_preview)
+        val placeholder = findViewById<LinearLayout>(R.id.layout_preview_placeholder)
+        val statusView = findViewById<TextView>(R.id.tv_live_status)
+        val liveDot = findViewById<View>(R.id.view_live_dot)
+
         livePreviewReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == VCamService.ACTION_BRIDGE_FRAME) {
                     val path = intent.getStringExtra(VCamService.EXTRA_FRAME_PATH) ?: return
                     val now = System.currentTimeMillis()
-                    // Throttle UI updates to ~15 FPS to avoid jank on the main thread.
-                    if (now - lastFrameTime < 66) return
+                    // Throttle UI updates to ~15 FPS and drop overlapping frames to keep UI smooth.
+                    if (now - lastFrameTime < 66 || !previewDecoding.compareAndSet(false, true)) return
                     lastFrameTime = now
                     lifecycleScope.launch(Dispatchers.IO) {
-                        val bmp = try { BitmapFactory.decodeFile(path) } catch (_: Exception) { null }
-                        if (bmp != null) {
-                            runOnUiThread {
-                                findViewById<ImageView>(R.id.iv_live_preview)?.setImageBitmap(bmp)
-                                findViewById<LinearLayout>(R.id.layout_preview_placeholder)
-                                    ?.visibility = View.GONE
-                                val status = findViewById<TextView>(R.id.tv_live_status)
-                                status?.text = getString(R.string.live_preview_active)
-                                status?.setTextColor(getColor(R.color.color_success))
-                                findViewById<View>(R.id.view_live_dot)
-                                    ?.backgroundTintList = ContextCompat.getColorStateList(
-                                        this@MainActivity, R.color.color_success)
+                        val bmp = try {
+                            BitmapFactory.decodeFile(path)
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            previewDecoding.set(false)
+                        }
+                        if (bmp != null && !isFinishing && !isDestroyed) {
+                            withContext(Dispatchers.Main) {
+                                ivPreview?.setImageBitmap(bmp)
+                                placeholder?.visibility = View.GONE
+                                statusView?.text = getString(R.string.live_preview_active)
+                                statusView?.setTextColor(getColor(R.color.color_success))
+                                liveDot?.backgroundTintList = ContextCompat.getColorStateList(
+                                    this@MainActivity, R.color.color_success
+                                )
                             }
                         }
                     }

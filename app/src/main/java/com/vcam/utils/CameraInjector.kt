@@ -627,14 +627,21 @@ class CameraInjector(
         return stage3
     }
 
+    // Reusable frame conversion buffers to avoid per-frame GC stutter during streaming
+    private var pixelBuffer: IntArray? = null
+    private var yuyvBuffer: ByteArray? = null
+
     private fun bitmapToYUYV(src: Bitmap, outW: Int, outH: Int): ByteArray {
         val bmp = if (src.width != outW || src.height != outH)
                       Bitmap.createScaledBitmap(src, outW, outH, true) else src
-        val pixels = IntArray(outW * outH)
+        val pixelCount = outW * outH
+        val pixels = pixelBuffer?.takeIf { it.size == pixelCount }
+            ?: IntArray(pixelCount).also { pixelBuffer = it }
         bmp.getPixels(pixels, 0, outW, 0, 0, outW, outH)
         if (bmp !== src) bmp.recycle()
 
-        val yuyv = ByteArray(outW * outH * 2)
+        val yuyv = yuyvBuffer?.takeIf { it.size == pixelCount * 2 }
+            ?: ByteArray(pixelCount * 2).also { yuyvBuffer = it }
         var idx = 0; var pi = 0
         while (pi < pixels.size - 1) {
             val p0 = pixels[pi]; val p1 = pixels[pi + 1]

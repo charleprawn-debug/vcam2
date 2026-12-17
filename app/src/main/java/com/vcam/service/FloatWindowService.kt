@@ -5,13 +5,16 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.app.*
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.view.*
 import android.view.animation.OvershootInterpolator
 import android.widget.*
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.vcam.R
 import com.vcam.ui.MainActivity
 import com.vcam.ui.PreviewActivity
@@ -97,8 +100,10 @@ class FloatWindowService : Service() {
                 val targetName = intent.getStringExtra(EXTRA_TARGET_NAME) ?: "All Apps"
                 val isVideo    = intent.getBooleanExtra(EXTRA_IS_VIDEO, false)
                 isBridgeMode   = intent.getBooleanExtra(EXTRA_IS_BRIDGE, false)
-                startForeground(NOTIF_ID, buildNotification(targetName, isVideo))
-                showFloatWindow(targetName, isVideo)
+                startForegroundCompat(buildNotification(targetName, isVideo))
+                if (Settings.canDrawOverlays(this)) {
+                    showFloatWindow(targetName, isVideo)
+                }
             }
             ACTION_STOP_FLOAT -> {
                 removeFloatWindow()
@@ -107,6 +112,23 @@ class FloatWindowService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        try {
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIF_ID, notification, type)
+        } catch (_: Exception) {
+            try { startForeground(NOTIF_ID, notification) } catch (_: Exception) {}
+        }
+    }
+
+    private fun sendControlBroadcast(intent: Intent) {
+        sendBroadcast(intent.setPackage(packageName))
     }
 
     override fun onDestroy() { removeFloatWindow(); super.onDestroy() }
@@ -146,7 +168,7 @@ class FloatWindowService : Service() {
                 updateModeTabs(view)
                 updateSlotButtonVisuals(view, activeSlot)
                 updateTypeLabel(view, activeSlot)
-                sendBroadcast(Intent(ACTION_SWITCH_SLOT).putExtra(EXTRA_SLOT, activeSlot))
+                sendControlBroadcast(Intent(ACTION_SWITCH_SLOT).putExtra(EXTRA_SLOT, activeSlot))
             }
         }
 
@@ -157,7 +179,7 @@ class FloatWindowService : Service() {
                 updateModeTabs(view)
                 updateSlotButtonVisuals(view, activeSlot)
                 updateTypeLabel(view, activeSlot)
-                sendBroadcast(Intent(ACTION_SWITCH_SLOT).putExtra(EXTRA_SLOT, activeSlot))
+                sendControlBroadcast(Intent(ACTION_SWITCH_SLOT).putExtra(EXTRA_SLOT, activeSlot))
             }
         }
 
@@ -202,7 +224,7 @@ class FloatWindowService : Service() {
         view.findViewById<ImageButton>(R.id.btn_float_rotate)?.setOnClickListener {
             currentRotation = (currentRotation + 90) % 360
             MediaSlotManager.setSlotRotation(this, activeSlot, currentRotation)
-            sendBroadcast(Intent(ACTION_ROTATE).putExtra("rotation", currentRotation))
+            sendControlBroadcast(Intent(ACTION_ROTATE).putExtra("rotation", currentRotation))
             view.findViewById<TextView>(R.id.tv_rotate_label)?.text = "${currentRotation}°"
             animateBounce(it)
         }
@@ -216,14 +238,16 @@ class FloatWindowService : Service() {
                     text = if (isMirrored) "عكس ✓" else "عكس"
                     setTextColor(if (isMirrored) 0xFF4F8EF7.toInt() else 0xFF888888.toInt())
                 }
-                sendBroadcast(Intent(ACTION_MIRROR).putExtra("mirror", isMirrored))
+                view.findViewById<TextView>(R.id.tv_float_mirror)?.text =
+                    getString(if (isMirrored) R.string.mirror_on else R.string.mirror_off)
+                sendControlBroadcast(Intent(ACTION_MIRROR).putExtra("mirror", isMirrored))
                 animateBounce(it)
             }
         }
 
         // ── Stop ──
         view.findViewById<ImageButton>(R.id.btn_float_stop)?.setOnClickListener {
-            sendBroadcast(Intent(ACTION_STOP_VCAM))
+            sendControlBroadcast(Intent(ACTION_STOP_VCAM))
             removeFloatWindow()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -233,7 +257,7 @@ class FloatWindowService : Service() {
         view.findViewById<android.widget.Button>(R.id.btn_float_zoom_in)?.setOnClickListener {
             zoomFactor = (zoomFactor + ZOOM_STEP).coerceAtMost(ZOOM_MAX)
             updateZoomLabel(view)
-            sendBroadcast(Intent(ACTION_ZOOM_IN).putExtra(EXTRA_ZOOM_FACTOR, zoomFactor))
+            sendControlBroadcast(Intent(ACTION_ZOOM_IN).putExtra(EXTRA_ZOOM_FACTOR, zoomFactor))
             animateBounce(it)
         }
 
@@ -241,7 +265,7 @@ class FloatWindowService : Service() {
         view.findViewById<android.widget.Button>(R.id.btn_float_zoom_out)?.setOnClickListener {
             zoomFactor = (zoomFactor - ZOOM_STEP).coerceAtLeast(ZOOM_MIN)
             updateZoomLabel(view)
-            sendBroadcast(Intent(ACTION_ZOOM_OUT).putExtra(EXTRA_ZOOM_FACTOR, zoomFactor))
+            sendControlBroadcast(Intent(ACTION_ZOOM_OUT).putExtra(EXTRA_ZOOM_FACTOR, zoomFactor))
             animateBounce(it)
         }
 
@@ -249,7 +273,7 @@ class FloatWindowService : Service() {
         view.findViewById<android.widget.Button>(R.id.btn_float_scale_up)?.setOnClickListener {
             scaleFactor = (scaleFactor + SCALE_STEP).coerceAtMost(SCALE_MAX)
             updateScaleLabel(view)
-            sendBroadcast(Intent(ACTION_SCALE_UP).putExtra(EXTRA_SCALE_FACTOR, scaleFactor))
+            sendControlBroadcast(Intent(ACTION_SCALE_UP).putExtra(EXTRA_SCALE_FACTOR, scaleFactor))
             animateBounce(it)
         }
 
@@ -257,35 +281,35 @@ class FloatWindowService : Service() {
         view.findViewById<android.widget.Button>(R.id.btn_float_scale_down)?.setOnClickListener {
             scaleFactor = (scaleFactor - SCALE_STEP).coerceAtLeast(SCALE_MIN)
             updateScaleLabel(view)
-            sendBroadcast(Intent(ACTION_SCALE_DOWN).putExtra(EXTRA_SCALE_FACTOR, scaleFactor))
+            sendControlBroadcast(Intent(ACTION_SCALE_DOWN).putExtra(EXTRA_SCALE_FACTOR, scaleFactor))
             animateBounce(it)
         }
 
         // ── PAN UP ──
         view.findViewById<android.widget.Button>(R.id.btn_float_pan_up)?.setOnClickListener {
             panY -= PAN_STEP
-            sendBroadcast(Intent(ACTION_PAN_UP).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
+            sendControlBroadcast(Intent(ACTION_PAN_UP).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
             animateBounce(it)
         }
 
         // ── PAN DOWN ──
         view.findViewById<android.widget.Button>(R.id.btn_float_pan_down)?.setOnClickListener {
             panY += PAN_STEP
-            sendBroadcast(Intent(ACTION_PAN_DOWN).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
+            sendControlBroadcast(Intent(ACTION_PAN_DOWN).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
             animateBounce(it)
         }
 
         // ── PAN LEFT ──
         view.findViewById<android.widget.Button>(R.id.btn_float_pan_left)?.setOnClickListener {
             panX -= PAN_STEP
-            sendBroadcast(Intent(ACTION_PAN_LEFT).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
+            sendControlBroadcast(Intent(ACTION_PAN_LEFT).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
             animateBounce(it)
         }
 
         // ── PAN RIGHT ──
         view.findViewById<android.widget.Button>(R.id.btn_float_pan_right)?.setOnClickListener {
             panX += PAN_STEP
-            sendBroadcast(Intent(ACTION_PAN_RIGHT).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
+            sendControlBroadcast(Intent(ACTION_PAN_RIGHT).putExtra(EXTRA_PAN_X, panX).putExtra(EXTRA_PAN_Y, panY))
             animateBounce(it)
         }
 
@@ -295,7 +319,7 @@ class FloatWindowService : Service() {
             zoomFactor = 1.0f; scaleFactor = 1.0f
             updateZoomLabel(view)
             updateScaleLabel(view)
-            sendBroadcast(Intent(ACTION_PAN_RESET)
+            sendControlBroadcast(Intent(ACTION_PAN_RESET)
                 .putExtra(EXTRA_PAN_X, 0)
                 .putExtra(EXTRA_PAN_Y, 0)
                 .putExtra(EXTRA_ZOOM_FACTOR, 1.0f)
@@ -324,10 +348,13 @@ class FloatWindowService : Service() {
             else            expandPanel(fabMain, panel)
         })
 
-        wm.addView(view, lp)
-
-        // Pulse animation on the FAB to attract attention
-        pulseFab(fabMain)
+        try {
+            wm.addView(view, lp)
+            // Pulse animation on the FAB to attract attention
+            pulseFab(fabMain)
+        } catch (_: Exception) {
+            floatView = null
+        }
     }
 
     // ── Label helpers ─────────────────────────────────────────────────
@@ -436,12 +463,12 @@ class FloatWindowService : Service() {
 
         updateSlotButtonVisuals(view, slot)
         updateTypeLabel(view, slot)
-        sendBroadcast(Intent(ACTION_SWITCH_SLOT).putExtra(EXTRA_SLOT, slot))
+        sendControlBroadcast(Intent(ACTION_SWITCH_SLOT).putExtra(EXTRA_SLOT, slot))
 
         // Broadcast current rotation so VCamService applies it to the new slot
-        sendBroadcast(Intent(ACTION_ROTATE).putExtra("rotation", currentRotation))
+        sendControlBroadcast(Intent(ACTION_ROTATE).putExtra("rotation", currentRotation))
         // Broadcast reset zoom/scale/pan
-        sendBroadcast(Intent(ACTION_PAN_RESET)
+        sendControlBroadcast(Intent(ACTION_PAN_RESET)
             .putExtra(EXTRA_PAN_X, 0)
             .putExtra(EXTRA_PAN_Y, 0)
             .putExtra(EXTRA_ZOOM_FACTOR, 1.0f)
@@ -469,6 +496,9 @@ class FloatWindowService : Service() {
         view.findViewById<TextView>(R.id.tv_float_type)?.text =
             if (isBridgeMode) getString(R.string.float_obs_live)
             else if (slot >= 5) "🎬 ${slot - 4}" else "📷 $slot"
+        view.findViewById<TextView>(R.id.tv_float_slot)?.text =
+            if (isBridgeMode) getString(R.string.float_obs_live)
+            else "حقل $slot"
     }
 
     // ── Preview ───────────────────────────────────────────────────────
@@ -497,6 +527,17 @@ class FloatWindowService : Service() {
         private var initX = 0; private var initY = 0
         private var touchX = 0f; private var touchY = 0f
         private var hasMoved = false
+        private val touchSlop = ViewConfiguration.get(this@FloatWindowService).scaledTouchSlop
+
+        private fun screenBounds(): Pair<Int, Int> {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.currentWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val dm = resources.displayMetrics
+                dm.widthPixels to dm.heightPixels
+            }
+        }
 
         override fun onTouch(v: View, event: MotionEvent): Boolean {
             when (event.action) {
@@ -508,11 +549,14 @@ class FloatWindowService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
+                    if (hasMoved || Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop) {
                         hasMoved = true
-                        lp.x = initX + dx
-                        lp.y = initY + dy
-                        wm.updateViewLayout(view, lp)
+                        val (sw, sh) = screenBounds()
+                        val maxX = (sw - view.width).coerceAtLeast(0)
+                        val maxY = (sh - view.height).coerceAtLeast(0)
+                        lp.x = (initX + dx).coerceIn(0, maxX)
+                        lp.y = (initY + dy).coerceIn(0, maxY)
+                        try { wm.updateViewLayout(view, lp) } catch (_: Exception) {}
                     }
                 }
                 MotionEvent.ACTION_UP -> {
@@ -537,7 +581,7 @@ class FloatWindowService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setSmallIcon(R.drawable.ic_vcam_notif)
             .setContentTitle("VCam Float — Active")
             .setContentText("Injecting ${if (isVideo) "video" else "image"} → $targetName")
             .setContentIntent(pi).setPriority(NotificationCompat.PRIORITY_MIN).setOngoing(true).build()

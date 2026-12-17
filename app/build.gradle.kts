@@ -79,6 +79,7 @@ plugins {
 
       packaging {
           jniLibs {
+              useLegacyPackaging = true
               keepDebugSymbols += setOf(
                   "**/vcplax.so",
                   "**/libvc.so",

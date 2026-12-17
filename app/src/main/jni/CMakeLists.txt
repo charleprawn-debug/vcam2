@@ -17,6 +17,7 @@ target_link_libraries(vcam_native
     ${android-lib}
 )
 target_compile_options(vcam_native PRIVATE -O2 -Wall -std=c++17)
+target_link_options(vcam_native PRIVATE "-Wl,-z,max-page-size=16384")
 
 # ── Library 2: vcam_inject — LD_PRELOAD Camera HAL hook ──────────────────────
 # Loaded into cameraserver or target app.
@@ -24,6 +25,7 @@ target_compile_options(vcam_native PRIVATE -O2 -Wall -std=c++17)
 add_library(vcam_inject SHARED vcam_inject.cpp)
 target_link_libraries(vcam_inject ${log-lib} dl)
 target_compile_options(vcam_inject PRIVATE -O2 -Wall -std=c++17)
+target_link_options(vcam_inject PRIVATE "-Wl,-z,max-page-size=16384")
 
 # Export both libs so they're packaged in the APK's jniLibs
 set_target_properties(vcam_native PROPERTIES

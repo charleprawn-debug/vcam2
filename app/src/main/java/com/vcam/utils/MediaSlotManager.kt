@@ -77,28 +77,56 @@ object MediaSlotManager {
 
     // ── Thumbnail ────────────────────────────────────────────────────
 
-    /** Get first-frame thumbnail for the slot with rotation applied. */
-    fun getThumbnail(context: Context, slot: Int): Bitmap? {
+    /** Get first-frame thumbnail for the slot with rotation applied, downsampled safely to avoid OOM. */
+    fun getThumbnail(context: Context, slot: Int, maxDim: Int = 1080): Bitmap? {
         val path = getSlotPath(context, slot) ?: return null
         val raw: Bitmap? = if (isSlotVideo(context, slot)) {
+            val mmr = MediaMetadataRetriever()
             try {
-                MediaMetadataRetriever().run {
-                    setDataSource(path)
-                    val bmp = getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    release()
-                    bmp
-                }
-            } catch (_: Exception) { null }
+                mmr.setDataSource(path)
+                mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+                null
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
         } else {
-            BitmapFactory.decodeFile(path)
+            decodeSampledBitmap(path, maxDim)
         }
         raw ?: return null
         val rotation = getSlotRotation(context, slot)
         return if (rotation != 0) {
             val m = Matrix().apply { postRotate(rotation.toFloat()) }
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-                .also { if (it !== raw) raw.recycle() }
+            try {
+                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                    .also { if (it !== raw) raw.recycle() }
+            } catch (_: OutOfMemoryError) {
+                raw
+            }
         } else raw
+    }
+
+    private fun decodeSampledBitmap(path: String, maxDim: Int): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sample = 1
+            while ((bounds.outWidth / (sample * 2)) >= maxDim ||
+                   (bounds.outHeight / (sample * 2)) >= maxDim) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeFile(path, opts)
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
+            null
+        }
     }
 
     private fun slotFile(context: Context, slot: Int, ext: String): File {
