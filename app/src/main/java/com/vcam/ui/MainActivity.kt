@@ -489,36 +489,52 @@ class MainActivity : AppCompatActivity() {
 
         livePreviewReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == VCamService.ACTION_BRIDGE_FRAME) {
-                    val path = intent.getStringExtra(VCamService.EXTRA_FRAME_PATH) ?: return
-                    val now = System.currentTimeMillis()
-                    // Throttle UI updates to ~15 FPS and drop overlapping frames to keep UI smooth.
-                    if (now - lastFrameTime < 66 || !previewDecoding.compareAndSet(false, true)) return
-                    lastFrameTime = now
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        val bmp = try {
-                            BitmapFactory.decodeFile(path)
-                        } catch (_: Exception) {
-                            null
-                        } finally {
-                            previewDecoding.set(false)
+                when (intent?.action) {
+                    VCamService.ACTION_INJECTION_STATE -> {
+                        val active = intent.getBooleanExtra(VCamService.EXTRA_STATE_ACTIVE, false)
+                        val engine = intent.getStringExtra(VCamService.EXTRA_STATE_ENGINE).orEmpty()
+                        val error = intent.getStringExtra(VCamService.EXTRA_STATE_ERROR)
+                        viewModel.setServiceRunning(active)
+                        if (active) {
+                            showSnack("الحقن نشط ($engine) — افتح أي تطبيق كاميرا")
+                        } else if (!error.isNullOrBlank()) {
+                            showSnack(error)
                         }
-                        if (bmp != null && !isFinishing && !isDestroyed) {
-                            withContext(Dispatchers.Main) {
-                                ivPreview?.setImageBitmap(bmp)
-                                placeholder?.visibility = View.GONE
-                                statusView?.text = getString(R.string.live_preview_active)
-                                statusView?.setTextColor(getColor(R.color.color_success))
-                                liveDot?.backgroundTintList = ContextCompat.getColorStateList(
-                                    this@MainActivity, R.color.color_success
-                                )
+                    }
+                    VCamService.ACTION_BRIDGE_FRAME -> {
+                        val path = intent.getStringExtra(VCamService.EXTRA_FRAME_PATH) ?: return
+                        val now = System.currentTimeMillis()
+                        // Throttle UI updates to ~15 FPS and drop overlapping frames to keep UI smooth.
+                        if (now - lastFrameTime < 66 || !previewDecoding.compareAndSet(false, true)) return
+                        lastFrameTime = now
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            val bmp = try {
+                                BitmapFactory.decodeFile(path)
+                            } catch (_: Exception) {
+                                null
+                            } finally {
+                                previewDecoding.set(false)
+                            }
+                            if (bmp != null && !isFinishing && !isDestroyed) {
+                                withContext(Dispatchers.Main) {
+                                    ivPreview?.setImageBitmap(bmp)
+                                    placeholder?.visibility = View.GONE
+                                    statusView?.text = getString(R.string.live_preview_active)
+                                    statusView?.setTextColor(getColor(R.color.color_success))
+                                    liveDot?.backgroundTintList = ContextCompat.getColorStateList(
+                                        this@MainActivity, R.color.color_success
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        val filter = IntentFilter(VCamService.ACTION_BRIDGE_FRAME)
+        val filter = IntentFilter().apply {
+            addAction(VCamService.ACTION_BRIDGE_FRAME)
+            addAction(VCamService.ACTION_INJECTION_STATE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(livePreviewReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {

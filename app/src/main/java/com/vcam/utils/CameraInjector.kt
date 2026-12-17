@@ -35,7 +35,8 @@ class CameraInjector(
     @Volatile var zoomFactor: Float = 1f,
     @Volatile var frameFillScale: Float = 1f,
     @Volatile var panX: Int = 0,
-    @Volatile var panY: Int = 0
+    @Volatile var panY: Int = 0,
+    private val onStateChanged: ((active: Boolean, engine: String, error: String?) -> Unit)? = null
 ) {
     companion object {
         private const val TAG      = "CameraInjector"
@@ -125,12 +126,20 @@ class CameraInjector(
         Log.d(TAG, "performInjection: isVideo=$isVideo target=$targetPackage")
         DiagnosticLog.info(TAG, "injection pipeline entered; path=$mediaPath; video=$isVideo; live=$isLiveStream")
 
+        // Ensure an active root shell before touching /data/ or camera HAL
+        if (!RootManager.ensureRootSync()) {
+            DiagnosticLog.error(TAG, "Root access denied; aborting injection")
+            onStateChanged?.invoke(false, "none", "صلاحية الروت غير ممنوحة — يرجى منح صلاحية الروت (Magisk / KernelSU)")
+            return
+        }
+
         // Bridg supplies a new JPEG roughly every 33 ms. It intentionally
         // bypasses the static-file Vcplax path and uses the existing native
         // V4L2/shared-frame injection path, so the original local workflow
         // remains unchanged.
         if (isLiveStream) {
             DiagnosticLog.info(TAG, "live stream selected: legacy V4L2/shared-file pipeline")
+            onStateChanged?.invoke(true, "OBS Bridge", null)
             legacyInject()
             return
         }
@@ -138,6 +147,7 @@ class CameraInjector(
         if (reuseActiveVcplax && VcplaxEngine.isRunning) {
             usingVcplax = true
             DiagnosticLog.info(TAG, "reusing active Vcplax Binder stream; skipping setup/start so it is not killed or restarted")
+            onStateChanged?.invoke(true, "Vcplax", null)
             monitorVcplaxTransforms()
             return
         }
@@ -156,18 +166,22 @@ class CameraInjector(
                     if (rotation != 0) VcplaxEngine.setRotation(rotation)
                     if (mirror)        VcplaxEngine.setMirror(true)
 
-                    // For vcplax path: monitor transform changes and apply via pre-processed source swap
+                    onStateChanged?.invoke(true, "Vcplax", null)
+
+                    // For vcplax path: monitor transform changes and auto-recover if vcplax dies
                     monitorVcplaxTransforms()
                     return
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "VcplaxEngine failed: ${e.message}")
+            DiagnosticLog.error(TAG, "VcplaxEngine exception", e)
         }
 
         // ── FALLBACK: Legacy HAL1 + v4l2loopback ──────────────────────────────
         DiagnosticLog.warn(TAG, "Vcplax unavailable or start failed; switching to legacy injection")
         Log.w(TAG, "VcplaxEngine unavailable — falling back to legacy injection")
+        onStateChanged?.invoke(true, "Legacy V4L2", null)
         legacyInject()
     }
 
@@ -192,9 +206,29 @@ class CameraInjector(
         // Force an initial render so the first frame is correct
         var firstRender = true
         var usingTransformedSource = false
+        var lastHealthCheckMs = System.currentTimeMillis()
+        var recoveryAttempts = 0
 
         try {
         while (running) {
+            val nowMs = System.currentTimeMillis()
+            // Lightweight watchdog every 2s: if vcplax died unexpectedly, auto-recover seamlessly
+            if (nowMs - lastHealthCheckMs >= 2000L) {
+                lastHealthCheckMs = nowMs
+                if (!VcplaxEngine.isRunning && recoveryAttempts < 3) {
+                    recoveryAttempts++
+                    DiagnosticLog.warn(TAG, "vcplax watchdog detected dead process; auto-recovering (attempt $recoveryAttempts)")
+                    val recovered = VcplaxEngine.setup(context) &&
+                        VcplaxEngine.startInjection(mediaPath, loop = isVideo)
+                    if (recovered) {
+                        recoveryAttempts = 0
+                        firstRender = true
+                        usingTransformedSource = false
+                        DiagnosticLog.info(TAG, "vcplax auto-recovery succeeded")
+                    }
+                }
+            }
+
             val z  = zoomFactor;  val s  = frameFillScale
             val px = panX;        val py = panY
             val r  = rotation;    val m  = mirror
@@ -209,7 +243,7 @@ class CameraInjector(
                         VcplaxEngine.setMirror(m)
                     }
 
-                    // Re-render via switchSource for spatial transforms (zoom/scale/pan),
+                    // Re-render via staged switchSource for spatial transforms (zoom/scale/pan),
                     // and restore original source cleanly when reset back to default.
                     val needsSpatial = (z != 1f || s != 1f || px != 0 || py != 0)
                     if (needsSpatial && cachedBitmap != null) {
@@ -217,19 +251,13 @@ class CameraInjector(
                         val tp = writeTempBitmap(transformed)
                         if (transformed !== cachedBitmap) transformed.recycle()
                         if (tp != null) {
-                            try {
-                                VcplaxEngine.getProxy()?.switchSource(tp, 1)
+                            if (VcplaxEngine.switchSourceStaged(tp, isVideo = false)) {
                                 usingTransformedSource = true
-                            } catch (e: Exception) {
-                                Log.w(TAG, "switchSource failed: ${e.message}")
                             }
                         }
                     } else if (!needsSpatial && usingTransformedSource) {
-                        try {
-                            VcplaxEngine.getProxy()?.switchSource(mediaPath, 1)
+                        if (VcplaxEngine.switchSourceStaged(mediaPath, isVideo = false)) {
                             usingTransformedSource = false
-                        } catch (e: Exception) {
-                            Log.w(TAG, "restore original source failed: ${e.message}")
                         }
                     }
                 } else {

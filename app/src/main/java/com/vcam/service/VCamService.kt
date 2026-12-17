@@ -35,6 +35,10 @@ class VCamService : Service() {
         const val ACTION_DISABLE_LINK   = "com.vcam.ACTION_DISABLE_LINK"
         const val ACTION_START_BRIDGE  = "com.vcam.ACTION_START_BRIDGE"
         const val ACTION_BRIDGE_FRAME = "com.vcam.ACTION_BRIDGE_FRAME"
+        const val ACTION_INJECTION_STATE = "com.vcam.ACTION_INJECTION_STATE"
+        const val EXTRA_STATE_ACTIVE   = "extra_state_active"
+        const val EXTRA_STATE_ENGINE   = "extra_state_engine"
+        const val EXTRA_STATE_ERROR    = "extra_state_error"
         const val EXTRA_FRAME_PATH    = "extra_frame_path"
         const val EXTRA_MEDIA_URI       = "extra_media_uri"
         const val EXTRA_MEDIA_PATH      = "extra_media_path"
@@ -246,6 +250,17 @@ class VCamService : Service() {
 
     // ── Injection ─────────────────────────────────────────────────────
 
+    private fun broadcastInjectionState(active: Boolean, engine: String, error: String? = null) {
+        isActive = active
+        sendBroadcast(
+            Intent(ACTION_INJECTION_STATE)
+                .setPackage(packageName)
+                .putExtra(EXTRA_STATE_ACTIVE, active)
+                .putExtra(EXTRA_STATE_ENGINE, engine)
+                .putExtra(EXTRA_STATE_ERROR, error)
+        )
+    }
+
     private suspend fun startInjection(
         mediaPath: String, targetPackage: String?,
         targetName: String, isVideo: Boolean,
@@ -259,16 +274,28 @@ class VCamService : Service() {
                 mediaPath     = mediaPath,
                 isVideo       = isVideo,
                 targetPackage = targetPackage,
-                rotation      = initialRotation
+                rotation      = initialRotation,
+                onStateChanged = { active, engine, error ->
+                    if (active) {
+                        broadcastInjectionState(true, engine, null)
+                        updateNotification(
+                            "VCam Active ✓ ($engine)",
+                            "الحقن نشط — افتح أي تطبيق كاميرا"
+                        )
+                    } else {
+                        broadcastInjectionState(false, engine, error)
+                        stopFloatWindow()
+                        updateNotification("VCam Error", error ?: "فشل تشغيل الحقن")
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
             )
             injector?.start()
             DiagnosticLog.info("VCamService", "CameraInjector start submitted")
-            updateNotification(
-                "VCam Active ✓",
-                "System-wide injection active — open any camera app"
-            )
         } catch (e: Exception) {
             DiagnosticLog.error("VCamService", "startInjection threw", e)
+            broadcastInjectionState(false, "error", e.message)
             updateNotification("VCam Error", e.message ?: "Unknown error")
         }
     }
@@ -284,14 +311,11 @@ class VCamService : Service() {
 
                 injector?.stopMonitorOnly()
 
-                val proxy = VcplaxEngine.getProxy()
                 var reuseActiveVcplax = false
-                if (proxy != null && VcplaxEngine.isRunning) {
-                    val result = proxy.switchSource(path, if (isVideo) 2 else 1)
-                    try { proxy.setLoop(isVideo) } catch (_: Exception) {}
-                    try { proxy.setRotation(slotRot) } catch (_: Exception) {}
-                    reuseActiveVcplax = VcplaxEngine.isRunning
-                    DiagnosticLog.info("VCamService", "Binder switchSource returned=$result; stillRunning=$reuseActiveVcplax; reuse=$reuseActiveVcplax")
+                if (VcplaxEngine.isRunning) {
+                    reuseActiveVcplax = VcplaxEngine.switchSourceStaged(path, isVideo)
+                    VcplaxEngine.setRotation(slotRot)
+                    DiagnosticLog.info("VCamService", "Binder switchSourceStaged stillRunning=$reuseActiveVcplax")
                 } else {
                     DiagnosticLog.warn("VCamService", "No active Vcplax Binder to switch; the new injector will perform a clean setup")
                 }

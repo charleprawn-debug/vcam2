@@ -13,20 +13,15 @@ import java.util.Random
 import java.util.zip.ZipFile
 
 /**
- * VcplaxEngine — manages the real camera injection engine.
+ * VcplaxEngine — manages the ShadowHook-based virtual camera injection engine.
  *
- * Architecture (reverse-engineered from working reference APK):
- *   1. Extract libvc.so, libshadowhook.so, vcplax (PIE executable) from the APK
- *   2. Copy them to /data/ (root-writable, ART-accessible)
- *   3. Run `vcplax <binderName> &` as root background process
- *      → vcplax registers itself as a Binder service in ServiceManager
- *      → vcplax loads libvc.so + libshadowhook.so
- *      → libvc.so uses ShadowHook to hook camera HAL functions in cameraserver
- *   4. Connect to the Binder service via ServiceManager.getService(binderName)
- *   5. Call start(filePath, autoRotate, loop) to begin injection
- *
- * This replaces Camera HAL1 LD_PRELOAD approach with proper ShadowHook-based
- * inline hooking that works on Android 10–14 with Camera2 API.
+ * Hardened for Magisk / KernelSU / APatch across Android 8–15:
+ *  - Ensures an active root shell (FLAG_MOUNT_MASTER) before deploying binaries
+ *  - Kills any stale vcplax cleanly via pkill/killall + rm before copying (prevents ETXTBSY)
+ *  - Launches vcplax detached with nohup + stdio redirection so libsu never hangs on pipes
+ *  - Sets SELinux contexts (chcon) on binaries and staged media in /data/local/tmp/vcam/
+ *    so cameraserver can read media files on Android 11–15 enforcing ROMs
+ *  - Preserves original SELinux mode instead of blindly toggling it
  */
 object VcplaxEngine {
 
@@ -36,6 +31,7 @@ object VcplaxEngine {
     private const val VC_LIB_PATH     = "/data/libvc.so"
     private const val SHADOW_LIB_PATH = "/data/libvc++.so"
     private const val VCPLAX_PATH     = "/data/vcplax"
+    private const val STAGE_DIR       = "/data/local/tmp/vcam"
 
     // Prefs
     private const val PREFS_NAME = "vcam_engine_v2"
@@ -44,14 +40,47 @@ object VcplaxEngine {
     @Volatile private var binderName: String? = null
     @Volatile private var proxy: VcamBinderProxy? = null
     @Volatile private var initialized = false
+    @Volatile private var selinuxWasEnforcing = true
 
     /**
-     * Full setup: extract binaries from APK → copy to /data/ → launch vcplax.
-     * Safe to call multiple times (kills existing instance first).
+     * Stage a media file into /data/local/tmp/vcam/ with world-readable permissions
+     * and safe SELinux label so both vcplax and cameraserver can always read it on Android 8–15.
+     */
+    fun stageMediaForInjection(sourcePath: String): String {
+        val src = File(sourcePath)
+        if (!src.exists()) return sourcePath
+        val ext = src.extension.ifBlank { "bin" }
+        val stagedPath = "$STAGE_DIR/media_${System.nanoTime()}.$ext"
+        val escapedSrc = sourcePath.replace("'", "'\\''")
+        val ok = RootManager.runCommands(
+            "mkdir -p $STAGE_DIR",
+            "chmod 755 $STAGE_DIR",
+            "cp '$escapedSrc' '$stagedPath'",
+            "chmod 644 '$stagedPath'",
+            "chcon u:object_r:shell_data_file:s0 '$stagedPath' 2>/dev/null || chcon u:object_r:system_file:s0 '$stagedPath' 2>/dev/null || true",
+            "ls -1t $STAGE_DIR/media_* 2>/dev/null | tail -n +5 | xargs rm -f 2>/dev/null || true"
+        )
+        val verified = ok && RootManager.runCommand("test -s '$stagedPath' && echo ok").output.contains("ok")
+        return if (verified) {
+            DiagnosticLog.info(TAG, "staged media for injection; src=$sourcePath -> staged=$stagedPath")
+            stagedPath
+        } else {
+            DiagnosticLog.warn(TAG, "media staging fallback to original path=$sourcePath")
+            sourcePath
+        }
+    }
+
+    /**
+     * Full setup: verify root → extract binaries → deploy to /data/ with SELinux labels → launch vcplax detached.
      */
     suspend fun setup(context: Context): Boolean = withContext(Dispatchers.IO) {
         DiagnosticLog.info(TAG, "setup entered; lib=$VC_LIB_PATH shadow=$SHADOW_LIB_PATH executable=$VCPLAX_PATH")
         try {
+            if (!RootManager.ensureRootSync()) {
+                DiagnosticLog.error(TAG, "Root access unavailable; cannot deploy vcplax")
+                return@withContext false
+            }
+
             // 1. Detect architecture reliably (many devices lack the `file` binary)
             val fileOut = RootManager.runCommand("file /system/bin/cameraserver 2>/dev/null").output
             val is32bit = when {
@@ -63,7 +92,7 @@ object VcplaxEngine {
             Log.d(TAG, "ABI: $abiDir")
             DiagnosticLog.info(TAG, "detected ABI=$abiDir; 32bit=$is32bit; abis=${Build.SUPPORTED_ABIS.joinToString()}")
 
-            // 2. Prefer already-extracted nativeLibraryDir (faster & split-APK safe), fallback to APK zip
+            // 2. Prefer pre-extracted nativeLibraryDir (faster & split-APK safe), fallback to APK zip
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val libDir: String = if (
                 File(nativeDir, "vcplax.so").exists() &&
@@ -90,37 +119,61 @@ object VcplaxEngine {
                 "$filesDir/$abiDir"
             }
 
-            // 3. Kill any running vcplax
-            RootManager.runCommand("killall vcplax 2>/dev/null; sleep 0.3")
-            // Any cached Binder belongs to the process just killed. Never call
-            // start() through that proxy after launching the replacement.
+            if (!File(libDir, "vcplax.so").exists()) {
+                DiagnosticLog.error(TAG, "vcplax.so not available for ABI=$abiDir in $libDir")
+                return@withContext false
+            }
+
+            // 3. Kill any running vcplax cleanly (works on devices without `killall`)
+            RootManager.runCommands(
+                "pkill -9 -x vcplax 2>/dev/null || killall -9 vcplax 2>/dev/null || true",
+                "sleep 0.25",
+                "rm -f $VCPLAX_PATH $VC_LIB_PATH $SHADOW_LIB_PATH"
+            )
             proxy = null
             initialized = false
-            DiagnosticLog.info(TAG, "cleared stale Binder proxy after stopping old vcplax")
+            DiagnosticLog.info(TAG, "cleared stale vcplax process and Binder proxy")
 
-            // 4. Copy to /data/ with root
-            RootManager.runCommand("cp '$libDir/libvc.so' $VC_LIB_PATH && chmod 644 $VC_LIB_PATH")
-            RootManager.runCommand("cp '$libDir/libshadowhook.so' $SHADOW_LIB_PATH && chmod 644 $SHADOW_LIB_PATH")
-            RootManager.runCommand("cp '$libDir/vcplax.so' $VCPLAX_PATH && chmod 700 $VCPLAX_PATH")
+            // 4. Deploy to /data/ with clean permissions and SELinux labels
+            val escapedLibDir = libDir.replace("'", "'\\''")
+            RootManager.runCommands(
+                "cp '$escapedLibDir/libvc.so' $VC_LIB_PATH && chmod 644 $VC_LIB_PATH",
+                "cp '$escapedLibDir/libshadowhook.so' $SHADOW_LIB_PATH && chmod 644 $SHADOW_LIB_PATH",
+                "cp '$escapedLibDir/vcplax.so' $VCPLAX_PATH && chmod 755 $VCPLAX_PATH",
+                "chcon u:object_r:system_file:s0 $VC_LIB_PATH $SHADOW_LIB_PATH $VCPLAX_PATH 2>/dev/null || true"
+            )
 
             // Verify copy succeeded
-            val vcplaxExists = RootManager.runCommand("test -f $VCPLAX_PATH && echo ok").output.contains("ok")
+            val vcplaxExists = RootManager.runCommand("test -x $VCPLAX_PATH && echo ok").output.contains("ok")
             if (!vcplaxExists) {
                 Log.e(TAG, "vcplax binary not found after copy")
-                DiagnosticLog.error(TAG, "vcplax missing after copy at $VCPLAX_PATH; source=$libDir/vcplax.so")
+                DiagnosticLog.error(TAG, "vcplax missing or not executable at $VCPLAX_PATH; source=$libDir/vcplax.so")
                 return@withContext false
             }
 
             // 5. Get or generate a unique Binder service name
             val svcName = getOrCreateServiceName(context)
             binderName  = svcName
-            DiagnosticLog.info(TAG, "launching Binder service process; serviceName=$svcName")
+            DiagnosticLog.info(TAG, "launching detached Binder service process; serviceName=$svcName")
 
-            // 6. Temporarily disable SELinux, start vcplax, re-enable
-            RootManager.runCommand("setenforce 0 2>/dev/null || true")
-            RootManager.runCommand("$VCPLAX_PATH $svcName &")
+            // 6. Record original SELinux state, temporarily set permissive, launch detached via nohup
+            val enforceState = RootManager.runCommand("getenforce 2>/dev/null").output.trim()
+            selinuxWasEnforcing = enforceState.equals("Enforcing", ignoreCase = true)
+            RootManager.runCommands(
+                "setenforce 0 2>/dev/null || true",
+                "nohup $VCPLAX_PATH $svcName </dev/null >/dev/null 2>&1 &",
+                "sleep 0.25"
+            )
 
-            Log.d(TAG, "vcplax started, binder name: $svcName")
+            // Verify process actually started
+            val pidOut = RootManager.runCommand("pidof vcplax 2>/dev/null || pgrep -x vcplax 2>/dev/null || true").output.trim()
+            if (pidOut.isBlank()) {
+                DiagnosticLog.error(TAG, "vcplax exited immediately after launch; serviceName=$svcName")
+                return@withContext false
+            }
+
+            Log.d(TAG, "vcplax started (pid=$pidOut), binder name: $svcName")
+            DiagnosticLog.info(TAG, "vcplax running; pid=$pidOut; binder=$svcName")
             initialized = true
             true
         } catch (e: Exception) {
@@ -132,18 +185,18 @@ object VcplaxEngine {
 
     /**
      * Connect to the running vcplax Binder service.
-     * Retries for up to 5 seconds.
+     * Fast-polls every 250ms for up to 5 seconds.
      */
     suspend fun connect(): VcamBinderProxy? = withContext(Dispatchers.IO) {
         val name = binderName ?: return@withContext null
 
-        repeat(10) { attempt ->
+        repeat(20) { attempt ->
             try {
                 val iBinder = Class.forName("android.os.ServiceManager")
                     .getMethod("getService", String::class.java)
                     .invoke(null, name) as? IBinder
 
-                if (iBinder != null) {
+                if (iBinder != null && iBinder.isBinderAlive) {
                     val p = VcamBinderProxy(iBinder)
                     proxy = p
                     Log.d(TAG, "Connected to vcplax Binder (attempt ${attempt + 1})")
@@ -151,10 +204,12 @@ object VcplaxEngine {
                     return@withContext p
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "connect attempt ${attempt + 1} failed: ${e.message}")
-                DiagnosticLog.warn(TAG, "Binder connection attempt ${attempt + 1} failed: ${e.message}")
+                if (attempt == 0 || attempt == 19) {
+                    Log.w(TAG, "connect attempt ${attempt + 1} failed: ${e.message}")
+                    DiagnosticLog.warn(TAG, "Binder connection attempt ${attempt + 1} failed: ${e.message}")
+                }
             }
-            delay(500)
+            delay(250)
         }
         Log.e(TAG, "Could not connect to vcplax Binder service")
         DiagnosticLog.error(TAG, "Could not connect to Binder service=$name after retries")
@@ -163,44 +218,66 @@ object VcplaxEngine {
 
     /**
      * Start camera injection with the given media file.
-     * @param mediaPath  absolute path to the image or video file
-     * @param loop       loop video indefinitely (ignored for images)
+     * Automatically stages the file in /data/local/tmp/vcam/ for universal readability.
      */
     suspend fun startInjection(mediaPath: String, loop: Boolean = true): Boolean =
         withContext(Dispatchers.IO) {
-            DiagnosticLog.info(TAG, "startInjection requested; path=$mediaPath; loop=$loop; binder=$binderName")
-            val svc = proxy ?: connect() ?: return@withContext false
+            val stagedPath = stageMediaForInjection(mediaPath)
+            DiagnosticLog.info(TAG, "startInjection requested; path=$stagedPath; loop=$loop; binder=$binderName")
+            val svc = proxy?.takeIf { it.asBinder().isBinderAlive } ?: connect() ?: return@withContext false
             return@withContext try {
-                val result = svc.start(mediaPath, autoRotate = false, loop = loop)
+                val result = svc.start(stagedPath, autoRotate = false, loop = loop)
                 Log.d(TAG, "start() returned: $result")
                 DiagnosticLog.info(TAG, "Binder start returned=$result")
-                // Wait for the injection to become active
+                // Poll swiftly for injection to become active (up to 4 seconds)
                 var retries = 0
-                while (retries < 6 && !svc.isRunning) {
-                    delay(500); retries++
+                while (retries < 16 && !svc.isRunning) {
+                    delay(250); retries++
                 }
                 val running = svc.isRunning
                 Log.d(TAG, "Injection active: $running")
                 DiagnosticLog.info(TAG, "injection status=$running; binderStatus=${try { svc.getStatus() } catch (e: Exception) { "error:${e.message}" }}; retries=$retries")
-                // Re-enable SELinux after successful start
-                if (running) RootManager.runCommand("setenforce 1 2>/dev/null || true")
+                // Restore SELinux only if it was originally enforcing
+                if (running && selinuxWasEnforcing) {
+                    RootManager.runCommand("setenforce 1 2>/dev/null || true")
+                }
                 running
             } catch (e: Exception) {
                 Log.e(TAG, "startInjection failed: ${e.message}", e)
-                DiagnosticLog.error(TAG, "startInjection failed for $mediaPath", e)
+                DiagnosticLog.error(TAG, "startInjection failed for $stagedPath", e)
                 false
             }
         }
+
+    /** Switch active source via live Binder using a universally readable staged copy. */
+    fun switchSourceStaged(mediaPath: String, isVideo: Boolean): Boolean {
+        val svc = proxy?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return try {
+            val stagedPath = stageMediaForInjection(mediaPath)
+            val res = svc.switchSource(stagedPath, if (isVideo) 2 else 1)
+            try { svc.setLoop(isVideo) } catch (_: Exception) {}
+            DiagnosticLog.info(TAG, "switchSourceStaged returned=$res; path=$stagedPath; isVideo=$isVideo")
+            svc.isRunning
+        } catch (e: Exception) {
+            DiagnosticLog.error(TAG, "switchSourceStaged failed", e)
+            false
+        }
+    }
 
     /** Stop injection and restore normal camera behaviour. */
     fun stopInjection() {
         DiagnosticLog.info(TAG, "stopInjection requested; binder=$binderName; hasProxy=${proxy != null}")
         try { proxy?.stop() } catch (_: Exception) {}
-        RootManager.runCommand("killall vcplax 2>/dev/null || true")
-        RootManager.runCommand("setenforce 1 2>/dev/null || true")
+        RootManager.runCommands(
+            "pkill -9 -x vcplax 2>/dev/null || killall -9 vcplax 2>/dev/null || true",
+            "rm -f $STAGE_DIR/media_* 2>/dev/null || true"
+        )
+        if (selinuxWasEnforcing) {
+            RootManager.runCommand("setenforce 1 2>/dev/null || true")
+        }
         proxy       = null
         initialized = false
-        DiagnosticLog.info(TAG, "stopInjection completed; vcplax killed and SELinux enforcement restored")
+        DiagnosticLog.info(TAG, "stopInjection completed; vcplax killed and SELinux restored")
     }
 
     fun setRotation(degrees: Int) {
@@ -211,7 +288,13 @@ object VcplaxEngine {
         try { proxy?.setMirror(enabled) } catch (_: Exception) {}
     }
 
-    val isRunning: Boolean get() = proxy?.isRunning == true
+    val isRunning: Boolean
+        get() = try {
+            val p = proxy
+            p != null && p.asBinder().isBinderAlive && p.isRunning
+        } catch (_: Exception) {
+            false
+        }
 
     fun getProxy(): VcamBinderProxy? = proxy
 
