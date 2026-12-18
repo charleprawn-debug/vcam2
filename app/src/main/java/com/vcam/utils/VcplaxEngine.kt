@@ -1,6 +1,7 @@
 package com.vcam.utils
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -62,10 +63,10 @@ object VcplaxEngine {
         )
         val verified = ok && RootManager.runCommand("test -s '$stagedPath' && echo ok").output.contains("ok")
         return if (verified) {
-            DiagnosticLog.info(TAG, "staged media for injection; src=$sourcePath -> staged=$stagedPath")
+            DiagnosticLog.info(TAG, "staged media for injection; src=$sourcePath -> staged=$stagedPath; sourceInfo=${describeMedia(sourcePath)}; stagedSize=${File(stagedPath).length()}")
             stagedPath
         } else {
-            DiagnosticLog.warn(TAG, "media staging fallback to original path=$sourcePath")
+            DiagnosticLog.warn(TAG, "media staging fallback to original path=$sourcePath; sourceInfo=${describeMedia(sourcePath)}")
             sourcePath
         }
     }
@@ -223,12 +224,12 @@ object VcplaxEngine {
     suspend fun startInjection(mediaPath: String, loop: Boolean = true): Boolean =
         withContext(Dispatchers.IO) {
             val stagedPath = stageMediaForInjection(mediaPath)
-            DiagnosticLog.info(TAG, "startInjection requested; path=$stagedPath; loop=$loop; binder=$binderName")
+            DiagnosticLog.info(TAG, "startInjection requested; path=$stagedPath; loop=$loop; mediaInfo=${describeMedia(mediaPath)}; binder=$binderName")
             val svc = proxy?.takeIf { it.asBinder().isBinderAlive } ?: connect() ?: return@withContext false
             return@withContext try {
                 val result = svc.start(stagedPath, autoRotate = false, loop = loop)
                 Log.d(TAG, "start() returned: $result")
-                DiagnosticLog.info(TAG, "Binder start returned=$result")
+                DiagnosticLog.info(TAG, "Binder start returned=$result; requestedLoop=$loop")
                 // Poll swiftly for injection to become active (up to 4 seconds)
                 var retries = 0
                 while (retries < 16 && !svc.isRunning) {
@@ -254,10 +255,17 @@ object VcplaxEngine {
         val svc = proxy?.takeIf { it.asBinder().isBinderAlive } ?: return false
         return try {
             val stagedPath = stageMediaForInjection(mediaPath)
+            val beforeStatus = try { svc.getStatus() } catch (_: Exception) { -1 }
+            DiagnosticLog.info(TAG, "switchSource begin; path=$stagedPath; isVideo=$isVideo; mediaInfo=${describeMedia(mediaPath)}; statusBefore=$beforeStatus")
             val res = svc.switchSource(stagedPath, if (isVideo) 2 else 1)
-            try { svc.setLoop(isVideo) } catch (_: Exception) {}
-            DiagnosticLog.info(TAG, "switchSourceStaged returned=$res; path=$stagedPath; isVideo=$isVideo")
-            svc.isRunning
+            val loopResult = try { svc.setLoop(isVideo) } catch (e: Exception) {
+                DiagnosticLog.error(TAG, "setLoop failed; requested=$isVideo", e)
+                Int.MIN_VALUE
+            }
+            val afterStatus = try { svc.getStatus() } catch (_: Exception) { -1 }
+            val running = svc.isRunning
+            DiagnosticLog.info(TAG, "switchSource end; switchResult=$res; loopRequested=$isVideo; loopResult=$loopResult; statusAfter=$afterStatus; running=$running; path=$stagedPath")
+            running
         } catch (e: Exception) {
             DiagnosticLog.error(TAG, "switchSourceStaged failed", e)
             false
@@ -288,6 +296,8 @@ object VcplaxEngine {
         try { proxy?.setMirror(enabled) } catch (_: Exception) {}
     }
 
+    fun getStatus(): Int = try { proxy?.getStatus() ?: -1 } catch (_: Exception) { -1 }
+
     val isRunning: Boolean
         get() = try {
             val p = proxy
@@ -297,6 +307,25 @@ object VcplaxEngine {
         }
 
     fun getProxy(): VcamBinderProxy? = proxy
+
+    /**
+     * Read media metadata without decoding frames. This is diagnostic-only and
+     * deliberately reports the original app-private file, not the staged copy.
+     */
+    private fun describeMedia(path: String): String {
+        val file = File(path)
+        if (!file.exists()) return "exists=false;path=$path"
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val get = { key: Int -> retriever.extractMetadata(key) ?: "?" }
+            "exists=true;size=${file.length()};ext=${file.extension.ifBlank { "?" }};mime=${get(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)};durationMs=${get(MediaMetadataRetriever.METADATA_KEY_DURATION)};width=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)};height=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)};fps=${get(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)};bitrate=${get(MediaMetadataRetriever.METADATA_KEY_BITRATE)};rotation=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)};frames=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)}"
+        } catch (e: Exception) {
+            "exists=true;size=${file.length()};ext=${file.extension.ifBlank { "?" }};metadataError=${e.javaClass.simpleName}:${e.message}"
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
+        }
+    }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 

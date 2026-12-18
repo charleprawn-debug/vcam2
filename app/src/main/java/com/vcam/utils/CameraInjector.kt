@@ -222,7 +222,12 @@ class CameraInjector(
             // Lightweight watchdog every 2s: if vcplax died unexpectedly, auto-recover seamlessly
             if (nowMs - lastHealthCheckMs >= 2000L) {
                 lastHealthCheckMs = nowMs
-                if (!VcplaxEngine.isRunning && recoveryAttempts < 3) {
+                val engineRunning = VcplaxEngine.isRunning
+                val engineStatus = VcplaxEngine.getStatus()
+                if (isVideo) {
+                    DiagnosticLog.info(TAG, "video watchdog; path=$mediaPath; loop=true; binderRunning=$engineRunning; binderStatus=$engineStatus; recoveryAttempts=$recoveryAttempts")
+                }
+                if (!engineRunning && recoveryAttempts < 3) {
                     recoveryAttempts++
                     DiagnosticLog.warn(TAG, "vcplax watchdog detected dead process; auto-recovering (attempt $recoveryAttempts)")
                     val recovered = VcplaxEngine.setup(context) &&
