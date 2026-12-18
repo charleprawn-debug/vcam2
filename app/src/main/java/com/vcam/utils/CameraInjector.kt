@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -173,6 +174,12 @@ class CameraInjector(
                     return
                 }
             }
+        } catch (e: CancellationException) {
+            // stopMonitorOnly() cancels this monitor intentionally during a source switch.
+            // Do not treat that normal cancellation as a Vcplax failure and start the
+            // legacy pipeline with the old mediaPath (which can break video switching).
+            DiagnosticLog.info(TAG, "Injection monitor cancelled normally; skipping legacy fallback")
+            return
         } catch (e: Exception) {
             Log.w(TAG, "VcplaxEngine failed: ${e.message}")
             DiagnosticLog.error(TAG, "VcplaxEngine exception", e)
