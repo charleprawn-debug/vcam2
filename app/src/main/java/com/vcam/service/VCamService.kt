@@ -312,19 +312,10 @@ class VCamService : Service() {
                 injector?.stopMonitorOnly()
 
                 var reuseActiveVcplax = false
-                // Vcplax can switch still images reliably while its Binder stream is
-                // alive, but switching a video in-place leaves its native decoder at
-                // the first buffer/GOP on some devices. Start video sources with a
-                // clean engine so the decoder is initialized against the new file.
-                // Image switching keeps the existing fast path unchanged.
-                val reuseLiveSource = VcplaxEngine.isRunning && !isVideo
-                if (reuseLiveSource) {
+                if (VcplaxEngine.isRunning) {
                     reuseActiveVcplax = VcplaxEngine.switchSourceStaged(path, isVideo)
                     VcplaxEngine.setRotation(slotRot)
                     DiagnosticLog.info("VCamService", "Binder switchSourceStaged stillRunning=$reuseActiveVcplax")
-                } else if (isVideo && VcplaxEngine.isRunning) {
-                    DiagnosticLog.info("VCamService", "video slot switch: restarting Vcplax cleanly for decoder initialization; path=$path")
-                    VcplaxEngine.stopInjection()
                 } else {
                     DiagnosticLog.warn("VCamService", "No active Vcplax Binder to switch; the new injector will perform a clean setup")
                 }
