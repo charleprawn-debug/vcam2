@@ -215,10 +215,19 @@ class CameraInjector(
         var usingTransformedSource = false
         var lastHealthCheckMs = System.currentTimeMillis()
         var recoveryAttempts = 0
+        var nextVideoRestartMs = if (isVideo) {
+            System.currentTimeMillis() + mediaDurationMs(mediaPath) + 250L
+        } else 0L
 
         try {
         while (running) {
             val nowMs = System.currentTimeMillis()
+            if (isVideo && nowMs >= nextVideoRestartMs) {
+                val durationMs = mediaDurationMs(mediaPath)
+                val restarted = VcplaxEngine.restartVideoPlayback(mediaPath)
+                DiagnosticLog.info(TAG, "video duration restart; restarted=$restarted; durationMs=$durationMs")
+                nextVideoRestartMs = nowMs + durationMs + 250L
+            }
             // Lightweight watchdog every 2s: if vcplax died unexpectedly, auto-recover seamlessly
             if (nowMs - lastHealthCheckMs >= 2000L) {
                 lastHealthCheckMs = nowMs
@@ -286,6 +295,19 @@ class CameraInjector(
         }
         } finally {
             cachedBitmap?.recycle()
+        }
+    }
+
+    private fun mediaDurationMs(path: String): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 1000L).coerceIn(100L, 24L * 60L * 60L * 1000L)
+        } catch (_: Exception) {
+            1000L
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
         }
     }
 

@@ -227,11 +227,11 @@ object VcplaxEngine {
             DiagnosticLog.info(TAG, "startInjection requested; path=$stagedPath; loop=$loop; mediaInfo=${describeMedia(mediaPath)}; binder=$binderName")
             val svc = proxy?.takeIf { it.asBinder().isBinderAlive } ?: connect() ?: return@withContext false
             return@withContext try {
-                // Vcplax applies its default playback range while handling START. On
-                // some devices that default is only the first GOP, even though the
-                // Binder status becomes 5. Start video without looping, explicitly
-                // select the complete media duration, then enable looping. Images
-                // retain the original one-shot START path unchanged.
+                // This vcplax build accepts START reliably, but rejects the
+                // optional range/loop transactions on the target device. Start
+                // videos as one-shot sources; the monitor performs a Binder-only
+                // restart after the full duration without killing vcplax or the
+                // camera server. Images keep their original path unchanged.
                 val isVideo = File(mediaPath).extension.equals("mp4", ignoreCase = true) ||
                     File(mediaPath).extension.equals("mkv", ignoreCase = true) ||
                     File(mediaPath).extension.equals("webm", ignoreCase = true) ||
@@ -240,13 +240,6 @@ object VcplaxEngine {
                 val result = svc.start(stagedPath, autoRotate = false, loop = startLoop)
                 Log.d(TAG, "start() returned: $result")
                 DiagnosticLog.info(TAG, "Binder start returned=$result; requestedLoop=$loop; startLoop=$startLoop; isVideo=$isVideo")
-                if (isVideo) {
-                    val durationMs = readDurationMs(mediaPath)
-                    val rangeResult = svc.setRange(0L, durationMs * 1000L)
-                    DiagnosticLog.info(TAG, "Binder setRange returned=$rangeResult; startUs=0; endUs=${durationMs * 1000L}; durationMs=$durationMs")
-                    val loopResult = svc.setLoop(loop)
-                    DiagnosticLog.info(TAG, "Binder setLoop returned=$loopResult; requestedLoop=$loop; sequence=start(no-loop)->range(full)->loop")
-                }
                 // Poll swiftly for injection to become active (up to 4 seconds)
                 var retries = 0
                 while (retries < 16 && !svc.isRunning) {
@@ -266,6 +259,20 @@ object VcplaxEngine {
                 false
             }
         }
+
+    /** Restart a video through the existing Binder process without killing cameraserver. */
+    fun restartVideoPlayback(mediaPath: String): Boolean {
+        val svc = proxy?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return try {
+            val stagedPath = stageMediaForInjection(mediaPath)
+            val result = svc.start(stagedPath, autoRotate = false, loop = false)
+            DiagnosticLog.info(TAG, "video Binder restart returned=$result; path=$stagedPath; loop=false")
+            result == 1 && svc.isRunning
+        } catch (e: Exception) {
+            DiagnosticLog.error(TAG, "video Binder restart failed; path=$mediaPath", e)
+            false
+        }
+    }
 
     /** Switch active source via live Binder using a universally readable staged copy. */
     fun switchSourceStaged(mediaPath: String, isVideo: Boolean): Boolean {
@@ -339,19 +346,6 @@ object VcplaxEngine {
             "exists=true;size=${file.length()};ext=${file.extension.ifBlank { "?" }};mime=${get(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)};durationMs=${get(MediaMetadataRetriever.METADATA_KEY_DURATION)};width=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)};height=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)};fps=${get(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)};bitrate=${get(MediaMetadataRetriever.METADATA_KEY_BITRATE)};rotation=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)};frames=${get(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)}"
         } catch (e: Exception) {
             "exists=true;size=${file.length()};ext=${file.extension.ifBlank { "?" }};metadataError=${e.javaClass.simpleName}:${e.message}"
-        } finally {
-            try { retriever.release() } catch (_: Exception) {}
-        }
-    }
-
-    private fun readDurationMs(path: String): Long {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L).coerceAtLeast(1L)
-        } catch (_: Exception) {
-            1L
         } finally {
             try { retriever.release() } catch (_: Exception) {}
         }
